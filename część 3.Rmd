@@ -1,0 +1,506 @@
+---
+title: "Bootstrap of Daily Loss Rates — BYD Tesla Toyota"
+output: html_document
+---
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+suppressPackageStartupMessages({
+  library(quantmod)
+  library(dplyr)
+})
+```
+
+```{r}
+from_date <- "2021-03-01"
+to_date   <- "2026-03-01"
+
+get_daily_prices <- function(ticker, column_name) {
+  raw <- getSymbols(
+    ticker,
+    src = "yahoo",
+    from = from_date,
+    to = to_date,
+    auto.assign = FALSE
+  )
+  prices <- Ad(raw)
+  colnames(prices) <- column_name
+  return(prices)
+}
+
+# Tickers Yahoo Finance:
+# BYD    -> 1211.HK
+# Tesla  -> TSLA
+# Toyota -> 7203.T
+byd_prices    <- get_daily_prices("1211.HK", "BYD")
+tesla_prices  <- get_daily_prices("TSLA",    "Tesla")
+toyota_prices <- get_daily_prices("7203.T",  "Toyota")
+
+# Wspólne daty notowań dla wszystkich trzech spółek
+prices <- Reduce(
+  function(x, y) merge(x, y, join = "inner"),
+  list(byd_prices, tesla_prices, toyota_prices)
+)
+
+get_daily_losses <- function(price_series) {
+  p <- as.numeric(price_series)
+  round(c(NA, -diff(p) / head(p, -1) * 100), 4)
+}
+
+losses <- data.frame(
+  Date   = index(prices),
+  BYD    = get_daily_losses(prices[, "BYD"]),
+  Tesla  = get_daily_losses(prices[, "Tesla"]),
+  Toyota = get_daily_losses(prices[, "Toyota"])
+) |>
+  na.omit()
+
+cat("Observations in base:", nrow(losses), "\n")
+head(losses)
+```
+
+```{r}
+set.seed(123)
+
+B <- 500   # liczba powtórzeń
+n_boot <- nrow(losses)
+
+boot_list <- vector("list", B)
+
+for (b in 1:B) {
+  
+  boot_indices <- sample(1:nrow(losses), size = n_boot, replace = TRUE)
+  
+  boot_sample <- losses[boot_indices, c("BYD", "Tesla", "Toyota")]
+  
+  rownames(boot_sample) <- NULL
+  
+  # dodajemy indeks bootstrapu
+  boot_sample$bootstrap_id <- b
+  
+  boot_list[[b]] <- boot_sample
+}
+
+# połączenie wszystkiego w jedną tabelę
+boot_all <- do.call(rbind, boot_list)
+
+head(boot_all)
+```
+
+```{r}
+suppressPackageStartupMessages({
+  library(VineCopula)
+  library(copula)
+})
+
+cvine_list <- vector("list", B)
+
+for (b in 1:B) {
+  
+  # 1. b-ta próba bootstrapowa
+  sample_b <- boot_list[[b]][, c("BYD", "Tesla", "Toyota")]
+  
+  # 2. pseudo-obserwacje
+  U <- pobs(as.matrix(sample_b))
+  colnames(U) <- c("BYD", "Tesla", "Toyota")
+  
+  # 3. wybór root node na podstawie sum |tau|
+  tau_matrix <- TauMatrix(U)
+  tau_sums <- colSums(abs(tau_matrix) - diag(3))
+  root <- names(which.max(tau_sums))
+  
+  # 4. ustalenie pozostałych dwóch zmiennych
+  others <- setdiff(colnames(U), root)
+  var2 <- others[1]
+  var3 <- others[2]
+  
+  # 5. Tree 1: pary bezwarunkowe
+  bc_root_var2 <- BiCopSelect(
+    U[, root], U[, var2],
+    familyset = NA,
+    selectioncrit = "AIC",
+    indeptest = FALSE,
+    level = 0.05
+  )
+  
+  bc_root_var3 <- BiCopSelect(
+    U[, root], U[, var3],
+    familyset = NA,
+    selectioncrit = "AIC",
+    indeptest = FALSE,
+    level = 0.05
+  )
+  
+  # 6. H-functions
+  h_var2_root <- pmax(
+    pmin(BiCopHfunc2(U[, root], U[, var2], bc_root_var2), 1 - 1e-10),
+    1e-10
+  )
+  
+  h_var3_root <- pmax(
+    pmin(BiCopHfunc2(U[, root], U[, var3], bc_root_var3), 1 - 1e-10),
+    1e-10
+  )
+  
+  # 7. Tree 2: para warunkowa
+  bc_var2_var3_given_root <- BiCopSelect(
+    h_var2_root, h_var3_root,
+    familyset = NA,
+    selectioncrit = "AIC",
+    indeptest = FALSE,
+    level = 0.05
+  )
+  
+  # 8. zapis wyników dla b-tej kopuły
+  cvine_list[[b]] <- list(
+    bootstrap_id = b,
+    root = root,
+    tau_sums = tau_sums,
+    tree1_edge1 = paste(root, var2, sep = "-"),
+    tree1_model1 = bc_root_var2,
+    tree1_edge2 = paste(root, var3, sep = "-"),
+    tree1_model2 = bc_root_var3,
+    tree2_edge = paste(var2, var3, "|", root),
+    tree2_model = bc_var2_var3_given_root,
+    U = U
+  )
+}
+```
+
+
+```{r bootstrap_descriptive_stats}
+bootstrap_stats <- data.frame(
+  bootstrap_id = 1:B,
+  
+  mean_BYD   = sapply(boot_list, function(x) mean(x$BYD)),
+  mean_Tesla = sapply(boot_list, function(x) mean(x$Tesla)),
+  mean_Toyota    = sapply(boot_list, function(x) mean(x$Toyota)),
+  
+  median_BYD   = sapply(boot_list, function(x) median(x$BYD)),
+  median_Tesla = sapply(boot_list, function(x) median(x$Tesla)),
+  median_Toyota    = sapply(boot_list, function(x) median(x$Toyota)),
+  
+  sd_BYD   = sapply(boot_list, function(x) sd(x$BYD)),
+  sd_Tesla = sapply(boot_list, function(x) sd(x$Tesla)),
+  sd_Toyota    = sapply(boot_list, function(x) sd(x$Toyota)),
+  
+  q95_BYD   = sapply(boot_list, function(x) quantile(x$BYD, 0.95)),
+  q95_Tesla = sapply(boot_list, function(x) quantile(x$Tesla, 0.95)),
+  q95_Toyota    = sapply(boot_list, function(x) quantile(x$Toyota, 0.95))
+)
+
+head(bootstrap_stats)
+summary(bootstrap_stats[, -1])
+```
+
+---
+
+# 2. Bootstrapowe przedziały ufności dla średniej i odchylenia standardowego
+
+To daje Ci konkretne przedziały ufności z bootstrapu.
+
+```{r bootstrap_ci_basic}
+ci_table <- data.frame(
+  Variable = c("BYD", "Tesla", "Toyota"),
+  
+  Mean_Lower = c(
+    quantile(bootstrap_stats$mean_BYD, 0.025),
+    quantile(bootstrap_stats$mean_Tesla, 0.025),
+    quantile(bootstrap_stats$mean_Toyota, 0.025)
+  ),
+  Mean_Upper = c(
+    quantile(bootstrap_stats$mean_BYD, 0.975),
+    quantile(bootstrap_stats$mean_Tesla, 0.975),
+    quantile(bootstrap_stats$mean_Toyota, 0.975)
+  ),
+  
+  SD_Lower = c(
+    quantile(bootstrap_stats$sd_BYD, 0.025),
+    quantile(bootstrap_stats$sd_Tesla, 0.025),
+    quantile(bootstrap_stats$sd_Toyota, 0.025)
+  ),
+  SD_Upper = c(
+    quantile(bootstrap_stats$sd_BYD, 0.975),
+    quantile(bootstrap_stats$sd_Tesla, 0.975),
+    quantile(bootstrap_stats$sd_Toyota, 0.975)
+  )
+)
+
+ci_table
+```
+
+# Cvinesummary
+```{r cvine_summary}
+cvine_summary <- data.frame(
+  bootstrap_id = sapply(cvine_list, function(x) x$bootstrap_id),
+  root         = sapply(cvine_list, function(x) x$root),
+  edge1        = sapply(cvine_list, function(x) x$tree1_edge1),
+  family1      = sapply(cvine_list, function(x) x$tree1_model1$familyname),
+  tau1         = sapply(cvine_list, function(x) x$tree1_model1$tau),
+  edge2        = sapply(cvine_list, function(x) x$tree1_edge2),
+  family2      = sapply(cvine_list, function(x) x$tree1_model2$familyname),
+  tau2         = sapply(cvine_list, function(x) x$tree1_model2$tau),
+  edge3        = sapply(cvine_list, function(x) x$tree2_edge),
+  family3      = sapply(cvine_list, function(x) x$tree2_model$familyname),
+  tau3         = sapply(cvine_list, function(x) x$tree2_model$tau)
+)
+
+head(cvine_summary)
+```
+
+---
+
+# 3. Bootstrapowa analiza zależności — Kendall’s tau
+
+To już jest bardzo ważne dla copuli, bo pokazuje stabilność zależności między parami spółek.
+
+```{r bootstrap_tau}
+tau_boot <- data.frame(
+  bootstrap_id = 1:B,
+  tau_BYD_Tesla = sapply(boot_list, function(x) cor(x$BYD, x$Tesla, method = "kendall")),
+  tau_BYD_Toyota    = sapply(boot_list, function(x) cor(x$BYD, x$Toyota, method = "kendall")),
+  tau_Tesla_Toyota  = sapply(boot_list, function(x) cor(x$Tesla, x$Toyota, method = "kendall"))
+)
+
+head(tau_boot)
+
+tau_ci <- data.frame(
+  Pair = c("BYD-Tesla", "BYD-Toyota", "Tesla-Toyota"),
+  Lower_95 = c(
+    quantile(tau_boot$tau_BYD_Tesla, 0.025),
+    quantile(tau_boot$tau_BYD_Toyota, 0.025),
+    quantile(tau_boot$tau_Tesla_Toyota, 0.025)
+  ),
+  Upper_95 = c(
+    quantile(tau_boot$tau_BYD_Tesla, 0.975),
+    quantile(tau_boot$tau_BYD_Toyota, 0.975),
+    quantile(tau_boot$tau_Tesla_Toyota, 0.975)
+  )
+)
+
+tau_ci
+```
+
+---
+
+# 4. Jak stabilny jest wybór root node?
+
+To sprawdza, która ze spółek najczęściej wychodzi jako root i czy wybór węzła głównego jest stabilny.
+
+```{r root_stability}
+root_freq <- table(sapply(cvine_list, function(x) x$root))
+root_freq
+prop.table(root_freq)
+```
+
+
+
+---
+
+# 5. Jak stabilne są rodziny kopuł?
+
+To pokazuje, czy model wybiera ciągle podobne rodziny, czy wynik mocno się zmienia
+```{r family_stability}
+family_summary <- data.frame(
+  bootstrap_id = 1:B,
+  family_tree1_1 = sapply(cvine_list, function(x) x$tree1_model1$familyname),
+  family_tree1_2 = sapply(cvine_list, function(x) x$tree1_model2$familyname),
+  family_tree2   = sapply(cvine_list, function(x) x$tree2_model$familyname)
+)
+
+table(family_summary$family_tree1_1)
+table(family_summary$family_tree1_2)
+table(family_summary$family_tree2)
+```
+
+
+---
+
+# 6. Bootstrapowe rozkłady parametrów tau z dopasowanych kopuł
+
+Tutaj patrzysz na tau wynikające już z dopasowanych par-copuli.
+
+```{r copula_tau_stability}
+copula_tau_summary <- data.frame(
+  bootstrap_id = 1:B,
+  tau_tree1_1 = sapply(cvine_list, function(x) x$tree1_model1$tau),
+  tau_tree1_2 = sapply(cvine_list, function(x) x$tree1_model2$tau),
+  tau_tree2   = sapply(cvine_list, function(x) x$tree2_model$tau)
+)
+
+summary(copula_tau_summary[, -1])
+
+copula_tau_ci <- data.frame(
+  Edge = c("Tree1 Edge1", "Tree1 Edge2", "Tree2 Conditional Edge"),
+  Lower_95 = c(
+    quantile(copula_tau_summary$tau_tree1_1, 0.025),
+    quantile(copula_tau_summary$tau_tree1_2, 0.025),
+    quantile(copula_tau_summary$tau_tree2, 0.025)
+  ),
+  Upper_95 = c(
+    quantile(copula_tau_summary$tau_tree1_1, 0.975),
+    quantile(copula_tau_summary$tau_tree1_2, 0.975),
+    quantile(copula_tau_summary$tau_tree2, 0.975)
+  )
+)
+
+copula_tau_ci
+```
+
+
+---
+
+# 7. Bootstrap VaR i ES dla każdej z 500 kopuł
+
+To jest najmocniejszy fragment, bo pokazuje niepewność końcowej miary ryzyka portfela.
+
+
+```{r bootstrap_var_es}
+set.seed(456)
+
+Nsim <- 5000
+
+risk_results <- vector("list", B)
+
+for (b in 1:B) {
+  
+  sample_b <- boot_list[[b]][, c("BYD", "Tesla", "Toyota")]
+  model_b  <- cvine_list[[b]]
+  
+  root <- model_b$root
+  edge1 <- strsplit(model_b$tree1_edge1, "-")[[1]]
+  edge2 <- strsplit(model_b$tree1_edge2, "-")[[1]]
+  
+  var2 <- edge1[2]
+  var3 <- edge2[2]
+  
+  bc_root_var2 <- model_b$tree1_model1
+  bc_root_var3 <- model_b$tree1_model2
+  bc_var2_var3_given_root <- model_b$tree2_model
+  
+  # 1. symulacja root i var2
+  sim_root_var2 <- BiCopSim(Nsim, bc_root_var2)
+  u_root <- sim_root_var2[, 1]
+  u_var2 <- sim_root_var2[, 2]
+  
+  # 2. symulacja var3
+  v_tree2 <- BiCopHinv2(
+    BiCopHfunc2(u_root, u_var2, bc_root_var2),
+    runif(Nsim),
+    bc_var2_var3_given_root
+  )
+  
+  u_var3 <- BiCopHinv2(u_root, v_tree2, bc_root_var3)
+  
+  # 3. przypisanie do nazw zmiennych
+  sim_df <- data.frame(matrix(NA, nrow = Nsim, ncol = 3))
+  colnames(sim_df) <- c("BYD", "Tesla", "Toyota")
+  
+  sim_df[, root] <- u_root
+  sim_df[, var2] <- u_var2
+  sim_df[, var3] <- u_var3
+  
+  # 4. back-transform do stóp strat
+  q_byd   <- quantile(sample_b$BYD,   probs = sim_df$BYD,   type = 1)
+  q_tesla <- quantile(sample_b$Tesla, probs = sim_df$Tesla, type = 1)
+  q_toyota    <- quantile(sample_b$Toyota,    probs = sim_df$Toyota,    type = 1)
+  
+  portfolio_loss <- (q_byd + q_tesla + q_toyota) / 3
+  
+  VaR_95 <- quantile(portfolio_loss, 0.95)
+  ES_95  <- mean(portfolio_loss[portfolio_loss > VaR_95])
+  
+  risk_results[[b]] <- data.frame(
+    bootstrap_id = b,
+    VaR_95 = as.numeric(VaR_95),
+    ES_95  = as.numeric(ES_95)
+  )
+}
+
+risk_summary <- do.call(rbind, risk_results)
+
+head(risk_summary)
+summary(risk_summary[, c("VaR_95", "ES_95")])
+```
+
+
+---
+
+# 8. Bootstrapowe przedziały ufności dla VaR i ES
+
+```{r var_es_ci}
+risk_ci <- data.frame(
+  Measure = c("VaR_95", "ES_95"),
+  Mean = c(mean(risk_summary$VaR_95), mean(risk_summary$ES_95)),
+  Median = c(median(risk_summary$VaR_95), median(risk_summary$ES_95)),
+  Lower_95 = c(
+    quantile(risk_summary$VaR_95, 0.025),
+    quantile(risk_summary$ES_95, 0.025)
+  ),
+  Upper_95 = c(
+    quantile(risk_summary$VaR_95, 0.975),
+    quantile(risk_summary$ES_95, 0.975)
+  )
+)
+
+risk_ci
+```
+
+
+---
+
+# 9. Histogramy bootstrapowe VaR i ES
+
+```{r risk_plots}
+par(mfrow = c(1, 2))
+
+hist(risk_summary$VaR_95,
+     breaks = 30,
+     col = "lightblue",
+     border = "white",
+     main = "Bootstrap distribution of VaR(95%)",
+     xlab = "VaR(95%)")
+
+abline(v = quantile(risk_summary$VaR_95, c(0.025, 0.975)),
+       col = "red", lty = 2, lwd = 2)
+
+hist(risk_summary$ES_95,
+     breaks = 30,
+     col = "mistyrose",
+     border = "white",
+     main = "Bootstrap distribution of ES(95%)",
+     xlab = "ES(95%)")
+
+abline(v = quantile(risk_summary$ES_95, c(0.025, 0.975)),
+       col = "red", lty = 2, lwd = 2)
+
+par(mfrow = c(1, 1))
+```
+
+
+```{r export_excel}
+# install.packages("writexl")
+library(writexl)
+# tworzymy listę arkuszy
+excel_output <- list(
+  "Bootstrap_Data" = boot_all,
+  "Copula_Summary" = cvine_summary,
+  "Descriptive_Stats" = bootstrap_stats,
+  "Tau_Bootstrap" = tau_boot,
+  "Risk_Results" = risk_summary,
+  "Risk_CI" = risk_ci
+)
+
+# zapis do pliku Excel
+write_xlsx(
+  excel_output,
+  file.path(Sys.getenv("USERPROFILE"), "Desktop", "bootstrap_cvine_results_BYD_Tesla_Toyota_daily.xlsx")
+)
+
+cat("Excel file saved successfully!\n")
+```
+
+```{r open_excel, eval=FALSE}
+browseURL("bootstrap_cvine_results_BYD_Tesla_Toyota_daily.xlsx")
+```

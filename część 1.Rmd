@@ -1,0 +1,476 @@
+---
+title: "projekt_specjalnosciowy_dzienne_BYD_Tesla_Toyota"
+author: "Oleksandra Krykun, Jan Pierzankowski, Ihor Diumin"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+**Libraries**
+```{r}
+# install.packages("dplyr")
+# install.packages("quantmod")
+# install.packages("moments")
+# install.packages("ggplot2")
+# install.packages("plotly")
+# install.packages("gamlss")
+# install.packages("VineCopula")
+
+suppressPackageStartupMessages(library(dplyr))
+suppressPackageStartupMessages(library(quantmod))
+suppressPackageStartupMessages(library(moments))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(plotly))
+suppressPackageStartupMessages(library(gamlss))
+suppressPackageStartupMessages(library(VineCopula))
+```
+
+**Data Collecting**
+```{r}
+from_date <- "2021-03-01"
+to_date   <- "2026-03-01"
+
+get_daily_prices <- function(ticker, column_name) {
+  raw <- getSymbols(
+    ticker,
+    src = "yahoo",
+    from = from_date,
+    to = to_date,
+    auto.assign = FALSE
+  )
+  prices <- Ad(raw)
+  colnames(prices) <- column_name
+  return(prices)
+}
+
+# Tickers Yahoo Finance:
+# BYD    -> 1211.HK
+# Tesla  -> TSLA
+# Toyota -> 7203.T
+byd_prices    <- get_daily_prices("1211.HK", "BYD")
+tesla_prices  <- get_daily_prices("TSLA",    "Tesla")
+toyota_prices <- get_daily_prices("7203.T",  "Toyota")
+
+# Wspólne daty notowań dla wszystkich trzech spółek
+prices <- Reduce(
+  function(x, y) merge(x, y, join = "inner"),
+  list(byd_prices, tesla_prices, toyota_prices)
+)
+
+byd    <- prices[, "BYD"]
+tesla  <- prices[, "Tesla"]
+toyota <- prices[, "Toyota"]
+```
+
+**Data Plotting**
+```{r}
+# Konwersja obiektów xts na data frames dla plotly
+byd_df <- data.frame(Date = index(byd), Price = as.numeric(byd))
+colnames(byd_df)[2] <- "BYD_Price"
+
+tesla_df <- data.frame(Date = index(tesla), Price = as.numeric(tesla))
+colnames(tesla_df)[2] <- "tesla_Price"
+
+toyota_df <- data.frame(Date = index(toyota), Price = as.numeric(toyota))
+colnames(toyota_df)[2] <- "Toyota_Price"
+
+# --- Plot 1: BYD ---
+byd_plot <- plot_ly(byd_df, x = ~Date, y = ~BYD_Price,
+                     type = 'scatter', mode = 'lines',
+                     line = list(color = 'darkgreen', width = 2),
+                     name = 'BYD',
+                     hovertemplate = 'Data: %{x}<br>Cena: $%{y:.2f}<extra></extra>') %>%
+  layout(title = list(text = "Kurs akcji BYD (2021-2026)", x = 0.5),
+         xaxis = list(title = "Data"),
+         yaxis = list(title = "Cena (USD)"))
+
+# --- Plot 2: Tesla ---
+tesla_plot <- plot_ly(tesla_df, x = ~Date, y = ~tesla_Price,
+                     type = 'scatter', mode = 'lines',
+                     line = list(color = 'darkred', width = 2),
+                     name = 'Tesla',
+                     hovertemplate = 'Data: %{x}<br>Cena: $%{y:.2f}<extra></extra>') %>%
+  layout(title = list(text = "Kurs akcji Tesla (2021-2026)", x = 0.5),
+         xaxis = list(title = "Data"),
+         yaxis = list(title = "Cena (USD)"))
+
+# --- Plot 3: Toyota ---
+toyota_plot <- plot_ly(toyota_df, x = ~Date, y = ~Toyota_Price,
+                     type = 'scatter', mode = 'lines',
+                     line = list(color = 'darkblue', width = 2),
+                     name = 'Toyota',
+                     hovertemplate = 'Data: %{x}<br>Cena: $%{y:.2f}<extra></extra>') %>%
+  layout(title = list(text = "Kurs akcji Toyota (2021-2026)", x = 0.5),
+         xaxis = list(title = "Data"),
+         yaxis = list(title = "Cena (USD)"))
+
+# --- Plot 4: Combined (Wspólny wykres) ---
+combined_plot <- plot_ly() %>%
+  # Ślad 1: BYD
+  add_trace(data = byd_df, x = ~Date, y = ~BYD_Price,
+            type = 'scatter', mode = 'lines',
+            line = list(color = 'darkgreen', width = 2),
+            name = 'BYD',
+            hovertemplate = 'Data: %{x}<br>BYD: $%{y:.2f}<extra></extra>') %>%
+  # Ślad 2: Tesla
+  add_trace(data = tesla_df, x = ~Date, y = ~tesla_Price,
+            type = 'scatter', mode = 'lines',
+            line = list(color = 'darkred', width = 2),
+            name = 'Tesla',
+            hovertemplate = 'Data: %{x}<br>Tesla: $%{y:.2f}<extra></extra>') %>%
+  # Ślad 3: Toyota
+  add_trace(data = toyota_df, x = ~Date, y = ~Toyota_Price,
+            type = 'scatter', mode = 'lines',
+            line = list(color = 'darkblue', width = 2),
+            name = 'Toyota',
+            hovertemplate = 'Data: %{x}<br>Toyota: $%{y:.2f}<extra></extra>',
+            yaxis = "y") %>%
+  # Ustawienia wyglądu (Layout)
+  layout(title = list(text = "Porównanie kursów: BYD vs Tesla vs Toyota (2021-2026)", x = 0.5),
+         xaxis = list(title = "Data"),
+         yaxis = list(title = "Cena (USD)",
+                      rangemode = "tozero"),
+         legend = list(x = 0.02, y = 0.98,
+                       bgcolor = 'rgba(255,255,255,0.8)'),
+         hovermode = "x unified") # Wspólny dymek dla daty
+
+# Wyświetlanie wykresów
+byd_plot
+tesla_plot
+toyota_plot
+combined_plot
+```
+
+**Obliczanie stop strat**
+```{r}
+# Dzienne stopy strat: dodatnia wartość oznacza spadek ceny względem poprzedniej sesji
+byd_loss    <- round(c(NA, -diff(as.numeric(byd))    / head(as.numeric(byd),    -1) * 100), 2)
+tesla_loss  <- round(c(NA, -diff(as.numeric(tesla))  / head(as.numeric(tesla),  -1) * 100), 2)
+toyota_loss <- round(c(NA, -diff(as.numeric(toyota)) / head(as.numeric(toyota), -1) * 100), 2)
+
+byd_daily    <- as.numeric(byd)
+tesla_daily  <- as.numeric(tesla)
+toyota_daily <- as.numeric(toyota)
+
+loss_data <- data.frame(
+  Data = index(prices),
+  byd_close = byd_daily,
+  byd_loss = byd_loss,
+  tesla_close = tesla_daily,
+  tesla_loss = tesla_loss,
+  toyota_close = toyota_daily,
+  toyota_loss = toyota_loss
+)
+
+loss_data <- loss_data %>% filter(!is.na(byd_loss))
+```
+
+**Wykresy słupkowe stopy strat**
+```{r}
+plot_loss_bars <- function(loss_vec, title_str, bar_color_pos = "darkred", bar_color_neg = "darkgreen") {
+  df <- data.frame(
+    Dzien = seq_along(loss_vec),
+    Strata = loss_vec,
+    Kolor = ifelse(loss_vec >= 0, bar_color_pos, bar_color_neg)
+  )
+  
+  ggplot(df, aes(x = Dzien, y = Strata, fill = Kolor)) +
+    geom_bar(stat = "identity", width = 0.8) +
+    scale_fill_identity() +
+    geom_hline(yintercept = 0, color = "gray40", linewidth = 0.4) +
+    labs(
+      title = title_str,
+      x = "Dzień notowań (L.p.)",
+      y = "Stopa straty (%)"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+}
+
+byd_loss_plot    <- plot_loss_bars(loss_data$byd_loss,   "Stopa straty dziennej - BYD")
+tesla_loss_plot  <- plot_loss_bars(loss_data$tesla_loss, "Stopa straty dziennej - Tesla")
+toyota_loss_plot     <- plot_loss_bars(loss_data$toyota_loss,    "Stopa straty dziennej - Toyota")
+
+byd_loss_plot
+tesla_loss_plot
+toyota_loss_plot
+```
+
+**Statystyki opisowe**
+```{r}
+summary_stats <- data.frame(
+  Statistic = c("N", "Średnia", "Mediana", "Wariancja", "Odchylenie standardowe", "Skośność", "Kurtoza"),
+  BYD = c(
+    length(na.omit(byd_loss)),
+    mean(byd_loss, na.rm = TRUE),
+    median(byd_loss, na.rm = TRUE),
+    var(byd_loss, na.rm = TRUE),
+    sd(byd_loss, na.rm = TRUE),
+    skewness(byd_loss, na.rm = TRUE),
+    kurtosis(byd_loss, na.rm = TRUE) - 3
+  ),
+  Tesla = c(
+    length(na.omit(tesla_loss)),
+    mean(tesla_loss, na.rm = TRUE),
+    median(tesla_loss, na.rm = TRUE),
+    var(tesla_loss, na.rm = TRUE),
+    sd(tesla_loss, na.rm = TRUE),
+    skewness(tesla_loss, na.rm = TRUE),
+    kurtosis(tesla_loss, na.rm = TRUE) - 3
+  ),
+  Toyota = c(
+    length(na.omit(toyota_loss)),
+    mean(toyota_loss, na.rm = TRUE),
+    median(toyota_loss, na.rm = TRUE),
+    var(toyota_loss, na.rm = TRUE),
+    sd(toyota_loss, na.rm = TRUE),
+    skewness(toyota_loss, na.rm = TRUE),
+    kurtosis(toyota_loss, na.rm = TRUE) - 3
+  )
+)
+
+summary_stats
+```
+
+**Histogramy stop strat**
+```{r}
+# Histogramy stóp strat
+plot_loss_hist <- function(loss_vec, title_str, fill_color = "darkred") {
+  df <- data.frame(Strata = loss_vec)
+  
+  ggplot(df, aes(x = Strata)) +
+    geom_histogram(binwidth = 0.5, fill = fill_color, color = "white", alpha = 0.7) +
+    geom_vline(xintercept = 0, color = "gray30", linewidth = 0.9, linetype = "dashed") +
+    labs(
+      title = title_str,
+      x = "Stopa straty (%)",
+      y = "Liczba dni"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank()
+    )
+}
+
+byd_hist   <- plot_loss_hist(loss_data$byd_loss,   "Histogram stóp strat – BYD",   fill_color = "darkgreen")
+tesla_hist <- plot_loss_hist(loss_data$tesla_loss, "Histogram stóp strat – Tesla", fill_color = "darkred")
+toyota_hist    <- plot_loss_hist(loss_data$toyota_loss,    "Histogram stóp strat – Toyota",    fill_color = "darkblue")
+
+byd_hist
+tesla_hist
+toyota_hist
+```
+
+**Analiza Rozkładów Brzegowych**
+```{r}
+# Dopasowanie rozkładu dla BYD, Tesla, Toyota
+# W bibliotece gamlss wszystkie parametry mają stale nazwy (mu, sigma, nu, tau), aby zapewnić spójność dla 100+ rozkładów dopasowania
+fit_byd_gamlss <- fitDist(loss_data$byd_loss, type = "realline", trace = FALSE)
+fit_tesla_gamlss <- fitDist(loss_data$tesla_loss, type = "realline", trace = FALSE)
+fit_toyota_gamlss <- fitDist(loss_data$toyota_loss, type = "realline", trace = FALSE)
+
+quick_summary <- function(fit_object, asset_name) {
+  cat(asset_name, ":\n")
+  cat("  Rozkład:", fit_object$family[2], "\n")
+  cat("  Parametry:\n")
+  for(i in 1:length(fit_object$parameters)) {
+    param_name <- fit_object$parameters[i]
+    param_value <- fit_object$mu[i]
+    cat("    ", param_name, "=", round(param_value, 4), "\n")
+  }
+  cat("\n")
+}
+```
+
+**Wyniki**
+```{r}
+quick_summary(fit_byd_gamlss, "BYD")
+quick_summary(fit_tesla_gamlss, "Tesla")
+quick_summary(fit_toyota_gamlss, "Toyota")
+```
+
+**Kopuły**
+
+*1. Przeksztalcenie rozkładów marginesowych za pomocą dystrybuanty*
+```{r}
+# Transformacja całkowa prawdopodobieństwa: u_i = F_i(x_i)
+# Przekształca każdą serię strat do rozkładu U[0,1] - wejścia wymaganego przez kopule.
+# Wykorzystujemy dopasowaną dystrybuantę (CDF) GAMLSS dla każdego aktywa
+
+pit_transform <- function(x, fit) {
+  fam <- fit$family[1]
+  
+  # w GAMLSS funkcje mają konwencję: dXXX–gęstość, pXXX–dystrybuanta
+  cdf_fn <- get(paste0("p", fam))
+  args <- list(q = x) # dla każdej stopy straty 
+  if ("mu"    %in% fit$parameters) args$mu    <- fitted(fit, "mu")[1]
+  if ("sigma" %in% fit$parameters) args$sigma <- fitted(fit, "sigma")[1]
+  if ("nu"    %in% fit$parameters) args$nu    <- fitted(fit, "nu")[1]
+  if ("tau"   %in% fit$parameters) args$tau   <- fitted(fit, "tau")[1]
+  
+  do.call(cdf_fn, args) # u_i=F(x_i)
+}
+
+u1 <- pit_transform(loss_data$byd_loss,   fit_byd_gamlss)    # F_1(x_1)
+u2 <- pit_transform(loss_data$tesla_loss, fit_tesla_gamlss)  # F_2(x_2)
+u3 <- pit_transform(loss_data$toyota_loss,    fit_toyota_gamlss)     # F_3(x_3)
+
+# Ograniczenie do otwartego przedziału (0,1) - wymagane przez procedury kopulowe
+clamp <- function(u, eps = 1e-6) pmax(eps, pmin(1 - eps, u))
+u1 <- clamp(u1); u2 <- clamp(u2); u3 <- clamp(u3)
+```
+
+*Sprawdzenie*
+```{r}
+# histogramy nie wyglądają na jednostajne, 
+# ale test Kolmogorov-Smirnov nie pozwała odrzucić hipotezę o jednostajności
+par(mfrow = c(1,3))
+hist(u1, main = "BYD PIT",   xlab = "u1", breaks = 10)
+hist(u2, main = "Tesla PIT", xlab = "u2", breaks = 10)
+hist(u3, main = "Toyota PIT",    xlab = "u3", breaks = 10)
+
+# Kolmogorov-Smirnov test against Uniform(0,1)
+ks.test(u1, "punif")  # p > 0.05 = cannot reject uniformity
+ks.test(u2, "punif")
+ks.test(u3, "punif")
+```
+
+**Konstrukcja kopuł parowych**
+```{r}
+#  f(x1,x2,x3) = f1(x1) · f2(x2) · f3(x3)
+#              · c_{1,2}( F1(x1), F2(x2) )               ← Drzewo 1, krawędź BYD–Tesla
+#              · c_{1,3}( F1(x1), F3(x3) )               ← Drzewo 1, krawędź BYD–Toyota
+#              · c_{2,3|1}( F(x2|x1), F(x3|x1) )         ← Drzewo 2, krawędź warunkowa
+#
+#  Notacja VineCopula:  Zmienna 1 = BYD, 2 = Tesla, 3 = Toyota
+#  C-vine z węzłem głównym 1 (BYD) dokładnie odtwarza powyższe wyprowadzenie.
+
+# Drzewo 1: c_{1,2} — BYD & Tesla 
+cop_12 <- BiCopSelect(u1, u2, familyset = NA, selectioncrit = "AIC", indeptest = TRUE)
+cat("c_{1,2}  BYD – Tesla:\n"); print(cop_12); cat("\n")
+
+# Drzewo 1: c_{1,3} — BYD & Toyota
+cop_13 <- BiCopSelect(u1, u3, familyset = NA, selectioncrit = "AIC", indeptest = TRUE)
+cat("c_{1,3}  BYD – Toyota:\n"); print(cop_13); cat("\n")
+
+# Warunkowe zmienne jednostajne dla Drzewa 2 
+# F(x2 | x1) = funkcja h kopuli c_{1,2} :  h_{2|1}(u2 | u1)
+# F(x3 | x1) = funkcja h kopuli c_{1,3} :  h_{3|1}(u3 | u1)
+v2_given_1 <- BiCopHfunc2(u1, u2, cop_12)  # F(x2 | x1)
+v3_given_1 <- BiCopHfunc2(u1, u3, cop_13)  # F(x3 | x1)
+
+# Drzewo 2: c_{2,3|1} — Tesla & Toyota warunkowo względem BYD
+cop_23_1 <- BiCopSelect(v2_given_1, v3_given_1, familyset = NA, selectioncrit = "AIC", indeptest = TRUE)
+cat("c_{2,3|1}  Tesla – Toyota | BYD:\n"); print(cop_23_1); cat("\n")
+```
+*2. 3-wymiarowa log-gęstość*
+```{r}
+# log f(x1,x2,x3) = log f1 + log f2 + log f3
+#                 + log c_{1,2} + log c_{1,3} + log c_{2,3|1}
+# (logarytmy gęstości marginalnych są tutaj pominięte; pokazana tylko część kopulowa)
+
+log_cop_density <- BiCopPDF(u1, u2, cop_12) |> log() +
+                   BiCopPDF(u1, u3, cop_13) |> log() +
+                   BiCopPDF(v2_given_1, v3_given_1, cop_23_1) |> log()
+
+cat("Podsumowanie log-gęstości kopuli dla obserwacji:\n")
+cat("  Średnia:", round(mean(log_cop_density), 4), "\n")
+cat("  Odch. std.:  ", round(sd(log_cop_density),   4), "\n")
+cat("  Suma (wkład do log-wiarygodności):", round(sum(log_cop_density), 4), "\n\n")
+```
+
+*Podsumowanie miaru Tau Kendala*
+```{r}
+cat("Tau Kendalla (wynikające z dopasowanych kopul parowych):\n")
+cat("  tau_{1,2}  BYD–Tesla       :", round(cop_12$tau,   4), "\n")
+cat("  tau_{1,3}  BYD–Toyota          :", round(cop_13$tau,   4), "\n")
+cat("  tau_{2,3|1} Tesla–Toyota|BYD  :", round(cop_23_1$tau, 4), "\n\n")
+```
+
+**Symulacja z dopasowanej strukturu vine**
+```{r}
+# Składanie w obiekt RVineMatrix do symulacji wspólnego rozkładu
+mat <- matrix(c(1, 1, 2,
+                0, 2, 1,
+                0, 0, 3), nrow = 3, byrow = TRUE)
+
+fam <- matrix(c(0,         cop_12$family, cop_13$family,
+                0,         0,             cop_23_1$family,
+                0,         0,             0), nrow = 3, byrow = TRUE)
+
+par_m <- matrix(c(0,        cop_12$par,  cop_13$par,
+                  0,        0,           cop_23_1$par,
+                  0,        0,           0), nrow = 3, byrow = TRUE)
+
+par2_m <- matrix(c(0,       cop_12$par2, cop_13$par2,
+                   0,       0,           cop_23_1$par2,
+                   0,       0,           0), nrow = 3, byrow = TRUE)
+
+RVM <- RVineMatrix(Matrix = mat, family = fam, par = par_m, par2 = par2_m,
+                   names = c("BYD", "Tesla", "Toyota"))
+
+set.seed(42)
+sim <- RVineSim(1000, RVM)
+colnames(sim) <- c("BYD", "Tesla", "Toyota")
+
+cat("Symulowane rozkłady jednostajne (1000 losowań) — sprawdzenie tau Kendalla:\n")
+cat("  Symulowane tau BYD–Tesla :", round(cor(sim[,1], sim[,2], method = "kendall"), 4), "\n")
+cat("  Symulowane tau BYD–Toyota    :", round(cor(sim[,1], sim[,3], method = "kendall"), 4), "\n")
+cat("  Symulowane tau Tesla–Toyota  :", round(cor(sim[,2], sim[,3], method = "kendall"), 4), "\n")
+```
+
+```{r var_es_pojedyncze_spolki}
+# ============================================================
+# VaR i ES dla pojedynczych spółek
+# ============================================================
+
+# Funkcja do liczenia VaR i ES
+licz_var_es <- function(loss_vector, alpha = 0.95) {
+  
+  # Usunięcie braków danych
+  loss_vector <- na.omit(loss_vector)
+  
+  # VaR jako kwantyl rozkładu stóp strat
+  VaR <- as.numeric(quantile(loss_vector, probs = alpha))
+  
+  # ES jako średnia strat większych lub równych VaR
+  ES <- mean(loss_vector[loss_vector >= VaR])
+  
+  return(
+    data.frame(
+      VaR_95 = round(VaR, 4),
+      ES_95 = round(ES, 4)
+    )
+  )
+}
+
+# Liczenie VaR i ES dla każdej spółki osobno
+var_es_byd <- licz_var_es(loss_data$byd_loss)
+var_es_tesla <- licz_var_es(loss_data$tesla_loss)
+var_es_toyota <- licz_var_es(loss_data$toyota_loss)
+
+# Połączenie wyników w jedną tabelę
+var_es_spolki <- rbind(
+  BYD = var_es_byd,
+  Tesla = var_es_tesla,
+  Toyota = var_es_toyota
+)
+
+# Dodanie kolumny z nazwą spółki
+var_es_spolki <- data.frame(
+  Spolka = rownames(var_es_spolki),
+  var_es_spolki,
+  row.names = NULL
+)
+
+# Wyświetlenie tabeli w RMarkdown
+knitr::kable(
+  var_es_spolki,
+  caption = "VaR i ES 95% dla pojedynczych spółek"
+)
+```
+
+
+

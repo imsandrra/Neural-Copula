@@ -1,0 +1,445 @@
+---
+title: "Copula-Based Portfolio Risk Analysis — Daily BYD Tesla Toyota"
+author: "Oleksandra Krykun, Jan Pierzankowski, Ihor Diumin"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+suppressPackageStartupMessages({
+  library(quantmod); library(dplyr); library(ggplot2)
+  library(gamlss); library(VineCopula); library(copula)
+})
+```
+
+## 1. Data & Daily Loss Rates
+
+```{r data}
+from_date <- "2021-03-01"
+to_date   <- "2026-03-01"
+
+get_daily_prices <- function(ticker, column_name) {
+  raw <- getSymbols(
+    ticker,
+    src = "yahoo",
+    from = from_date,
+    to = to_date,
+    auto.assign = FALSE
+  )
+  prices <- Ad(raw)
+  colnames(prices) <- column_name
+  return(prices)
+}
+
+# Tickers Yahoo Finance:
+# BYD    -> 1211.HK
+# Tesla  -> TSLA
+# Toyota -> 7203.T
+byd_prices    <- get_daily_prices("1211.HK", "BYD")
+tesla_prices  <- get_daily_prices("TSLA",    "Tesla")
+toyota_prices <- get_daily_prices("7203.T",  "Toyota")
+
+# Wspólne daty notowań dla wszystkich trzech spółek
+prices <- Reduce(
+  function(x, y) merge(x, y, join = "inner"),
+  list(byd_prices, tesla_prices, toyota_prices)
+)
+
+get_daily_losses <- function(price_series) {
+  p <- as.numeric(price_series)
+  round(c(NA, -diff(p) / head(p, -1) * 100), 4)
+}
+
+losses <- data.frame(
+  Date   = index(prices),
+  BYD    = get_daily_losses(prices[, "BYD"]),
+  Tesla  = get_daily_losses(prices[, "Tesla"]),
+  Toyota = get_daily_losses(prices[, "Toyota"])
+) |>
+  na.omit()
+
+cat("Observations:", nrow(losses), "\n")
+summary(losses[, c("BYD", "Tesla", "Toyota")])
+```
+
+## 2. Marginal Distribution Fitting
+
+```{r margins}
+fit_best <- function(x, name) {
+  families <- list(NO = NO, TF = TF, GU = GU, LO = LO)
+  fits <- lapply(families, \(f) try(gamlss(x ~ 1, family = f, trace = FALSE), silent = TRUE))
+  aics <- sapply(fits, \(m) if (inherits(m, "gamlss")) AIC(m) else Inf)
+  best_name <- names(which.min(aics))
+  cat(name, "-> best family:", best_name, "| AIC:", round(min(aics), 2), "\n")
+  fits[[best_name]]
+}
+
+fit_byd    <- fit_best(losses$BYD,    "BYD")
+fit_tesla  <- fit_best(losses$Tesla,  "Tesla")
+fit_toyota <- fit_best(losses$Toyota, "Toyota")
+```
+
+## 3. PIT — Parametric Uniform Transforms
+
+```{r pit}
+get_pit <- function(model, x) {
+  fam  <- model$family[1]
+  pfun <- get(paste0("p", fam))
+  mu    <- fitted(model, "mu")
+  sigma <- fitted(model, "sigma")
+  if ("nu" %in% model$parameters) {
+    nu <- fitted(model, "nu")
+    return(pfun(x, mu = mu, sigma = sigma, nu = nu))
+  }
+  pfun(x, mu = mu, sigma = sigma)
+}
+
+pit_list <- list(
+  BYD    = get_pit(fit_byd,    losses$BYD),
+  Tesla  = get_pit(fit_tesla,  losses$Tesla),
+  Toyota = get_pit(fit_toyota, losses$Toyota)
+)
+
+par(mfrow = c(1, 3))
+for (name in names(pit_list)) {
+  hist(pit_list[[name]], breaks = 10, freq = FALSE, col = "steelblue", border = "white",
+       main = paste("PIT –", name), xlab = "u", ylim = c(0, 2))
+  abline(h = 1, col = "red", lty = 2, lwd = 2)
+}
+par(mfrow = c(1, 1))
+```
+
+## 4. Pseudo-Observations (Empirical Uniform Transform)
+
+```{r pobs}
+# pobs is the standard non-parametric route for copula estimation
+U <- pobs(as.matrix(losses[, c("BYD", "Tesla", "Toyota")]))
+colnames(U) <- c("BYD", "Tesla", "Toyota")
+
+par(mfrow = c(1, 3))
+for (i in 1:3) {
+  hist(U[, i], breaks = 10, freq = FALSE, col = "steelblue", border = "white",
+       main = colnames(U)[i], xlab = "u", ylim = c(0, 2))
+  abline(h = 1, col = "red", lty = 2, lwd = 2)
+}
+par(mfrow = c(1, 1))
+```
+
+## 5. C-Vine Construction
+
+The general pair copula decomposition (PCC) for three variables without the simplifying assumption is:
+$$f(x_1,x_2,x_3) = f_1 \cdot f_2 \cdot f_3 \cdot c_{12}(F_1,F_2) \cdot c_{13}(F_1,F_3) \cdot c_{23|1}(F_{2|1}, F_{3|1}| x_1)$$
+where the conditional copula $c_{23;1}$ and its parameters may depend on the specific value of the root $x_1$. 
+
+To minimize this dependency and simplify the model, we select the **root node** as the variable with the highest sum of absolute pairwise correlations (Kendall’s $\tau$). This captures the most significant dependence in the first tree.
+
+By applying the **Simplifying Assumption**, we assume the copula type and parameters of $c_{23|1}$ are constant regardless of $x_1$, yielding the operational C-vine formula:
+$$f(x_1,x_2,x_3) = f_1 \cdot f_2 \cdot f_3 \cdot c_{12}(F_1,F_2) \cdot c_{13}(F_1,F_3) \cdot c_{23|1}(F_{2|1}, F_{3|1})$$
+
+```{r root}
+tau_matrix <- TauMatrix(U)
+
+tau_sums <- colSums(abs(tau_matrix) - diag(3))
+cat("Sum of |tau| per variable:\n")
+print(round(tau_sums, 4))
+root <- names(which.max(tau_sums))
+cat("Suggested root:", root, "\n")
+```
+
+```{r cvine}
+# Tree 1: unconditional pairs (BYD as root)
+bc_byd_tesla <- BiCopSelect(U[,"BYD"], U[,"Tesla"], familyset = NA, selectioncrit = "AIC",
+                             indeptest = TRUE, level = 0.05)
+bc_byd_toyota <- BiCopSelect(U[,"BYD"], U[,"Toyota"], familyset = NA, selectioncrit = "AIC",
+                              indeptest = TRUE, level = 0.05)
+
+# H-functions: F(Tesla|BYD), F(Toyota|BYD)
+h_tesla_byd <- pmax(pmin(BiCopHfunc2(U[,"BYD"], U[,"Tesla"], bc_byd_tesla), 1-1e-10), 1e-10)
+h_toyota_byd <- pmax(pmin(BiCopHfunc2(U[,"BYD"], U[,"Toyota"], bc_byd_toyota), 1-1e-10), 1e-10)
+
+# Tree 2: conditional pair (Tesla – Toyota | BYD)
+bc_tesla_toyota_given_byd <- BiCopSelect(h_tesla_byd, h_toyota_byd, familyset = NA,
+                                          selectioncrit = "AIC", indeptest = TRUE, level = 0.05)
+
+cat("=== C-VINE STRUCTURE (root: BYD) ===\n")
+cat(sprintf("c_BYD-Tesla            %-20s tau=%+.4f\n", bc_byd_tesla$familyname,              bc_byd_tesla$tau))
+cat(sprintf("c_BYD-Toyota           %-20s tau=%+.4f\n", bc_byd_toyota$familyname,             bc_byd_toyota$tau))
+cat(sprintf("c_Tesla-Toyota|BYD     %-20s tau=%+.4f\n", bc_tesla_toyota_given_byd$familyname, bc_tesla_toyota_given_byd$tau))
+```
+
+## 6. Copula Visualization
+
+```{r viz}
+par(mfrow = c(1, 3))
+
+plot(U[,"BYD"], U[,"Tesla"], pch = 19, col = rgb(.2,.4,.8,.6), cex = .8,
+     xlab = "BYD", ylab = "Tesla",
+     main = sprintf("c_BYD-Tesla: %s", bc_byd_tesla$familyname)); grid()
+
+plot(U[,"BYD"], U[,"Toyota"], pch = 19, col = rgb(.8,.3,.2,.6), cex = .8,
+     xlab = "BYD", ylab = "Toyota",
+     main = sprintf("c_BYD-Toyota: %s", bc_byd_toyota$familyname)); grid()
+
+plot(h_tesla_byd, h_toyota_byd, pch = 19, col = rgb(.2,.7,.3,.6), cex = .8,
+     xlab = "F(Tesla|BYD)", ylab = "F(Toyota|BYD)",
+     main = sprintf("c_Tesla-Toyota|BYD: %s", bc_tesla_toyota_given_byd$familyname)); grid()
+
+par(mfrow = c(1, 1))
+```
+
+## 7. Simulation (100 000 paths)
+
+```{r simulation}
+set.seed(42)
+N <- 100000
+
+# Step 1: simulate (u_BYD, u_Tesla) from Tree 1 pair c_BYD-Tesla
+sim_byd_tesla <- BiCopSim(N, bc_byd_tesla)
+u_byd <- sim_byd_tesla[, 1]
+u_tesla <- sim_byd_tesla[, 2]
+
+# Step 2: simulate u_Toyota using Tree 1 pair c_BYD-Toyota and Tree 2 pair c_Tesla-Toyota|BYD
+v_tree2 <- BiCopHinv2(
+  BiCopHfunc2(u_byd, u_tesla, bc_byd_tesla),  # F(Tesla|BYD)
+  runif(N),
+  bc_tesla_toyota_given_byd                   # invert c_Tesla-Toyota|BYD
+)
+
+u_toyota <- BiCopHinv2(u_byd, v_tree2, bc_byd_toyota)  # invert c_BYD-Toyota
+
+sim_U <- cbind(u_byd, u_tesla, u_toyota)
+colnames(sim_U) <- c("BYD", "Tesla", "Toyota")
+
+# Back-transform to loss scale using empirical quantiles
+q_byd    <- quantile(losses$BYD,    probs = u_byd,    type = 1)
+q_tesla  <- quantile(losses$Tesla,  probs = u_tesla,  type = 1)
+q_toyota <- quantile(losses$Toyota, probs = u_toyota, type = 1)
+
+portfolio_loss <- (q_byd + q_tesla + q_toyota) / 3
+
+VaR_95 <- quantile(portfolio_loss, 0.95)
+ES_95  <- mean(portfolio_loss[portfolio_loss > VaR_95])
+
+cat(sprintf("VaR (95%%):  %.4f%%\nES  (95%%):  %.4f%%\n", VaR_95, ES_95))
+
+hist(portfolio_loss, breaks = 100, freq = FALSE, col = "lightblue", border = "white",
+     main = "Simulated Portfolio Loss Distribution",
+     xlab = "Daily Loss (%)")
+abline(v = VaR_95, col = "red",     lwd = 2, lty = 2)
+abline(v = ES_95,  col = "darkred", lwd = 2, lty = 1)
+legend("topright", legend = c(sprintf("VaR 95%% = %.2f%%", VaR_95),
+                               sprintf("ES  95%% = %.2f%%", ES_95)),
+       col = c("red", "darkred"), lty = c(2, 1), lwd = 2, bty = "n")
+```
+```{r VaR_portfela, message=FALSE, warning=FALSE}
+# ============================================================
+# VaR PORTFELA – INTERAKTYWNY WYKRES 3D Z MINIMUM
+# ============================================================
+
+library(plotly)
+
+# ------------------------------------------------------------
+# 1. Dane z symulacji
+# ------------------------------------------------------------
+
+sim_losses <- data.frame(
+  BYD = as.numeric(q_byd),
+  Tesla = as.numeric(q_tesla),
+  Toyota = as.numeric(q_toyota)
+)
+
+# ------------------------------------------------------------
+# 2. Siatka wag portfela
+# BYD + Tesla + Toyota = 1
+# ------------------------------------------------------------
+
+w_seq <- seq(0, 1, by = 0.05)
+
+weight_grid <- expand.grid(
+  BYD = w_seq,
+  Tesla = w_seq
+)
+
+weight_grid$Toyota <- 1 - weight_grid$BYD - weight_grid$Tesla
+
+# zostawiamy tylko poprawne kombinacje wag
+weight_grid <- weight_grid[weight_grid$Toyota >= 0, ]
+
+weight_grid$VaR_95 <- NA
+weight_grid$ES_95 <- NA
+
+# ------------------------------------------------------------
+# 3. Liczenie VaR i ES dla każdej kombinacji wag
+# ------------------------------------------------------------
+
+for (i in 1:nrow(weight_grid)) {
+  
+  portfolio_loss_i <- 
+    weight_grid$BYD[i]    * sim_losses$BYD +
+    weight_grid$Tesla[i]  * sim_losses$Tesla +
+    weight_grid$Toyota[i] * sim_losses$Toyota
+  
+  VaR_i <- quantile(portfolio_loss_i, 0.95, na.rm = TRUE)
+  ES_i  <- mean(portfolio_loss_i[portfolio_loss_i > VaR_i], na.rm = TRUE)
+  
+  weight_grid$VaR_95[i] <- as.numeric(VaR_i)
+  weight_grid$ES_95[i]  <- as.numeric(ES_i)
+}
+
+# ------------------------------------------------------------
+# 4. Punkt minimalnego VaR
+# ------------------------------------------------------------
+
+min_var_point <- weight_grid[which.min(weight_grid$VaR_95), ]
+
+knitr::kable(
+  min_var_point,
+  caption = "Wagi portfela dla minimalnego VaR 95%"
+)
+
+# ------------------------------------------------------------
+# 5. Interaktywny wykres VaR portfela
+# ------------------------------------------------------------
+
+plot_var <- plot_ly(
+  data = weight_grid,
+  x = ~BYD,
+  y = ~Tesla,
+  z = ~VaR_95,
+  type = "scatter3d",
+  mode = "markers",
+  showlegend = FALSE,
+  marker = list(
+    size = 4,
+    color = ~VaR_95,
+    colorscale = "Reds",
+    showscale = TRUE,
+    colorbar = list(title = "VaR 95%")
+  ),
+  text = ~paste(
+    "BYD:", round(BYD, 2),
+    "<br>Tesla:", round(Tesla, 2),
+    "<br>Toyota:", round(Toyota, 2),
+    "<br>VaR 95%:", round(VaR_95, 4)
+  ),
+  hoverinfo = "text"
+) %>%
+  add_markers(
+    data = min_var_point,
+    x = ~BYD,
+    y = ~Tesla,
+    z = ~VaR_95,
+    type = "scatter3d",
+    mode = "markers",
+    showlegend = FALSE,
+    marker = list(
+      size = 9,
+      color = "red",
+      symbol = "circle"
+    ),
+    text = ~paste(
+      "MINIMUM VaR",
+      "<br>BYD:", round(BYD, 2),
+      "<br>Tesla:", round(Tesla, 2),
+      "<br>Toyota:", round(Toyota, 2),
+      "<br>VaR 95%:", round(VaR_95, 4)
+    ),
+    hoverinfo = "text",
+    inherit = FALSE
+  ) %>%
+  layout(
+    title = "VaR portfela",
+    showlegend = FALSE,
+    scene = list(
+      xaxis = list(title = "Waga BYD"),
+      yaxis = list(title = "Waga Tesla"),
+      zaxis = list(title = "VaR 95%")
+    )
+  )
+
+plot_var
+```
+
+```{r ES_portfela, message=FALSE, warning=FALSE}
+# ============================================================
+# ES PORTFELA – INTERAKTYWNY WYKRES 3D Z MINIMUM
+# ============================================================
+
+library(plotly)
+
+# ------------------------------------------------------------
+# 1. Punkt minimalnego ES
+# ------------------------------------------------------------
+
+min_es_point <- weight_grid[which.min(weight_grid$ES_95), ]
+
+knitr::kable(
+  min_es_point,
+  caption = "Wagi portfela dla minimalnego ES 95%"
+)
+
+# ------------------------------------------------------------
+# 2. Interaktywny wykres ES portfela
+# ------------------------------------------------------------
+
+plot_es <- plot_ly(
+  data = weight_grid,
+  x = ~BYD,
+  y = ~Tesla,
+  z = ~ES_95,
+  type = "scatter3d",
+  mode = "markers",
+  showlegend = FALSE,
+  marker = list(
+    size = 4,
+    color = ~ES_95,
+    colorscale = "Blues",
+    showscale = TRUE,
+    colorbar = list(title = "ES 95%")
+  ),
+  text = ~paste(
+    "BYD:", round(BYD, 2),
+    "<br>Tesla:", round(Tesla, 2),
+    "<br>Toyota:", round(Toyota, 2),
+    "<br>ES 95%:", round(ES_95, 4)
+  ),
+  hoverinfo = "text"
+) %>%
+  add_markers(
+    data = min_es_point,
+    x = ~BYD,
+    y = ~Tesla,
+    z = ~ES_95,
+    type = "scatter3d",
+    mode = "markers",
+    showlegend = FALSE,
+    marker = list(
+      size = 9,
+      color = "red",
+      symbol = "circle"
+    ),
+    text = ~paste(
+      "MINIMUM ES",
+      "<br>BYD:", round(BYD, 2),
+      "<br>Tesla:", round(Tesla, 2),
+      "<br>Toyota:", round(Toyota, 2),
+      "<br>ES 95%:", round(ES_95, 4)
+    ),
+    hoverinfo = "text",
+    inherit = FALSE
+  ) %>%
+  layout(
+    title = "ES portfela",
+    showlegend = FALSE,
+    scene = list(
+      xaxis = list(title = "Waga BYD"),
+      yaxis = list(title = "Waga Tesla"),
+      zaxis = list(title = "ES 95%")
+    )
+  )
+
+plot_es
+```
